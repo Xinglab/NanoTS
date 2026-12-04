@@ -7,6 +7,10 @@
 
 ## **Update**
 
+**v1.0.2**
+
+* Added `--max_pileup_depth` to `unphased_call` and `full_pipeline`. The candidate pileup defaults to 5,000 reads per position. Use a higher value for high-coverage data or `0` for uncapped pileup. Set model feature sampling separately with `--depth`.
+
 **v1.0.1**
 
 * Added `--contigs auto` and explicit contig selection throughout calling and phasing, supporting RefSeq and numeric chromosome names.
@@ -104,8 +108,9 @@ Append a numeric suffix to each BAM alignment QNAME based on its count per read,
 | `--contigs` | Canonical `chr*` names | Exact contig names, or `auto` for all contigs shared by BAM and FASTA. |
 | `--ALT`     | 2       | Minimum number of reads supporting the ALT allele.                                |
 | `--total`   | 2       | Minimum total read coverage required at a variant site.   |
-| `--ratio`   | 0.05    | Minimum proportion of ALT reads relative to total coverage.  |
-| `--depth`   | 1000    | Maximum number of reads sampled per variant (`0` to disable limit).       |
+| `--ratio`   | 0.05    | Minimum ALT read proportion, `ALT / (REF + ALT)`, for SNP candidates. |
+| `--max_pileup_depth` | 5000 | Maximum pileup depth per position during SNP candidate extraction (`0` to disable limit). |
+| `--depth`   | 1000    | Maximum reads sampled per variant during model feature extraction (`0` to disable limit). |
 
 🔹 **Note:** Increasing `--ALT` and `--total` thresholds may affect haplotype inference efficiency.
 
@@ -144,7 +149,7 @@ Extracts features from H1 & H2 BAM and performs phased deep learning-based SNP c
 | Argument    | Default | Description                                           |
 |-------------|---------|-------------------------------------------------------|
 | `--threads` | 24      | Number of CPU threads.                                |
-| `--depth`   | 1000    | Maximum reads per variant (`0` to disable limit).   |
+| `--depth`   | 1000    | Maximum reads sampled per variant during model feature extraction (`0` to disable limit). |
 | `--contigs` | Canonical `chr*` names | Exact contig names, or `auto` for all contigs shared by BAM and FASTA. |
 
 ---
@@ -179,9 +184,39 @@ Runs the entire NanoTS pipeline from a BAM file through final phased VCF output,
 | `--contigs` | Canonical `chr*` names | Exact contig names, or `auto` for all contigs shared by BAM and FASTA. |
 | `--ALT`     | 2       | Minimum number of reads supporting the ALT allele.                                |
 | `--total`   | 2       | Minimum total read coverage required at a variant site.   |
-| `--ratio`   | 0.05    | Minimum proportion of ALT reads relative to total coverage.  |
-| `--depth`   | 1000    | Maximum number of reads sampled per variant (`0` to disable limit).       |
+| `--ratio`   | 0.05    | Minimum ALT read proportion, `ALT / (REF + ALT)`, for SNP candidates. |
+| `--max_pileup_depth` | 5000 | Maximum pileup depth per position during SNP candidate extraction (`0` to disable limit). |
+| `--depth`   | 1000    | Maximum reads sampled per variant during model feature extraction (`0` to disable limit). |
 | `--hap_qual`  | 10      | QUAL threshold to filter SNPs during haplotype phasing.       |
+
+### **Pileup depth and model feature sampling**
+
+`unphased_call` and `full_pipeline` accept `--max_pileup_depth` to control SAMtools mpileup during SNP candidate extraction. The standalone `source/nanoTS/bam2tpileup.py` accepts the same option.
+
+| Option | Effect |
+|--------|--------|
+| `--max_pileup_depth 5000` | Default pileup depth limit; also used when the option is omitted. |
+| `--max_pileup_depth 50000` | Increase the pileup depth limit to 50,000. |
+| `--max_pileup_depth 0` | Disable the pileup depth limit. |
+
+This command removes the pileup depth limit and uses the default model feature sampling of 1,000 reads per variant.
+
+```bash
+nanoTS full_pipeline \
+  --bam reads.bam \
+  --ref reference.fasta \
+  --model_unphased model/unphased_dRNA_nanopore_R104_HG002.pth \
+  --model_phased model/phased_dRNA_nanopore_R104_HG002.pth \
+  --outdir nanots_result \
+  --max_pileup_depth 0 \
+  --depth 1000
+```
+
+The run log reports the selected pileup limit. Set it during `unphased_call` when running the pipeline in separate steps. The later steps phase the unphased calls and extract features from the haplotype BAMs using the existing candidate sites. The separate `--depth` option controls model feature sampling in both unphased and phased calling.
+
+Output REF/ALT counts and ALT fractions reflect the candidate pileup. At high-coverage sites, increasing or removing the cap may improve allele fraction estimation but can increase runtime and memory use. For a separate full-depth recount, use uncapped pileup with matching filters, the same ALT allele, and the same `ALT / (REF + ALT)` denominator.
+
+Candidates must still meet `--ratio` (5% by default). A site with an uncapped ALT fraction of 0.491% falls below that threshold. Changing the pileup limit can therefore change candidate selection, neighboring candidate features, and downstream phasing and predictions. Evaluate accuracy separately when using a different pileup limit, especially for low ALT fractions.
 
 ### **Reference contig selection**
 
@@ -231,6 +266,7 @@ nanoTS full_pipeline \
   --ALT 2 \
   --total 2 \
   --ratio 0.05 \
+  --max_pileup_depth 5000 \
   --depth 1000 \
   --hap_qual 10
 ##################################
@@ -248,6 +284,7 @@ nanoTS unphased_call \
   --ALT 2 \
   --total 2 \
   --ratio 0.05 \
+  --max_pileup_depth 5000 \
   --depth 1000 \
   --outdir $outdir \
   --model ../model/unphased_cDNA_nanopore_R104_HG002.pth
@@ -295,7 +332,7 @@ singularity exec -B "$EXAMPLE_DIR","$MODEL_DIR" "$SIF" \
     --model_phased  "$MODEL_DIR/phased_cDNA_nanopore_R104_HG002.pth" \
     --outdir "$OUTDIR" \
     --threads 24 \
-    --ALT 2 --total 2 --ratio 0.05 --depth 1000 --hap_qual 10
+    --ALT 2 --total 2 --ratio 0.05 --max_pileup_depth 5000 --depth 1000 --hap_qual 10
 ```
 
 ---

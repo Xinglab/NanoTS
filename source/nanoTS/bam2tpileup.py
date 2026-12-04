@@ -1,6 +1,7 @@
 import sys
 import argparse
 import subprocess
+import tempfile
 from collections import Counter
 import re
 import pysam
@@ -12,6 +13,43 @@ if __package__:
     from .contigs import add_contigs_argument, parse_region, resolve_contigs
 else:
     from contigs import add_contigs_argument, parse_region, resolve_contigs
+
+DEFAULT_MAX_PILEUP_DEPTH = 5000
+SAMTOOLS_MAX_DEPTH = 2**31 - 1
+
+
+class PileupError(RuntimeError):
+    """Raised when samtools mpileup fails."""
+
+
+def validate_max_pileup_depth(value):
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= SAMTOOLS_MAX_DEPTH:
+        raise ValueError(f"--max_pileup_depth must be an integer from 0 to {SAMTOOLS_MAX_DEPTH} (0 disables the limit).")
+
+
+def max_pileup_depth_argument(value):
+    try:
+        depth = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a non-negative integer") from exc
+    try:
+        validate_max_pileup_depth(depth)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return depth
+
+
+def add_max_pileup_depth_argument(parser):
+    parser.add_argument(
+        "--max_pileup_depth", type=max_pileup_depth_argument,
+        default=DEFAULT_MAX_PILEUP_DEPTH, metavar="INT",
+        help="Maximum read depth per position for samtools mpileup during SNP candidate "
+             "extraction. Set to 0 to disable the depth limit. Increasing this value may "
+             "improve allele fraction estimation at high-coverage sites but may increase "
+             "runtime and memory usage (default: 5000).",
+    )
+
+
 def log_likelihood(lambda_, i, k, epsilon=0.05):
     """Log-likelihood function for RNA editing level estimation."""
     p = lambda_ * (1 - epsilon) + (1 - lambda_) * epsilon
@@ -157,26 +195,35 @@ def parse_pileup(input_stream, mismath_min=5, total_min=10, ratio_min=0.05, epsi
     return results
 
 def run_mpileup_wrapper(args):
-    (region, bam_path, ref_path, mismatch, total, ratio,epsilon)=args
-    return run_mpileup(region, bam_path, ref_path, mismatch, total, ratio,epsilon)
+    return run_mpileup(*args)
 
-def run_mpileup(region, bam_path, ref_path, mismatch, total, ratio,epsilon):
+def run_mpileup(region, bam_path, ref_path, mismatch, total, ratio,epsilon,
+                max_pileup_depth=DEFAULT_MAX_PILEUP_DEPTH):
     """
     Run SAMtools mpileup for a specific region and parse the output.
     """
+    validate_max_pileup_depth(max_pileup_depth)
     samtools_cmd = [
         "samtools", "mpileup", "-B",
         "-f", ref_path,
         "--excl-flags", "2316",
         "--min-BQ", "0",
-        "--max-depth", "5000",
+        "--max-depth", str(max_pileup_depth),
         "--min-MQ", "20",
         bam_path,
         "-r", region
     ]
-    process = subprocess.Popen(samtools_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    with process.stdout as output_stream:
-        return parse_pileup(output_stream, mismath_min=mismatch, total_min=total, ratio_min=ratio,epsilon_value=epsilon)
+    # Capture diagnostics without letting a full stderr pipe stall the pileup.
+    with tempfile.TemporaryFile(mode="w+t") as stderr:
+        with subprocess.Popen(samtools_cmd, stdout=subprocess.PIPE, stderr=stderr, text=True) as process:
+            results = parse_pileup(process.stdout, mismath_min=mismatch, total_min=total,
+                                   ratio_min=ratio, epsilon_value=epsilon)
+        if process.returncode:
+            stderr.seek(0)
+            detail = stderr.read().strip()
+            raise PileupError(f"samtools mpileup failed for {region} with --max-depth {max_pileup_depth} "
+                              f"(exit status {process.returncode}): {detail}")
+    return results
 
 def split_regions(chrom, length, block_size=100000):
     """
@@ -199,10 +246,14 @@ def split_regions_start(chrom, start_pos,end_pos, block_size=100000):
         regions.append(f"{chrom}:{start}-{end}")
     return regions
         
-def process_bam(bam_path, ref_path, region=None, mismatch=5, total=10, ratio=0.05, threads=4,epsilon=0.01, contigs=None):
+def process_bam(bam_path, ref_path, region=None, mismatch=5, total=10, ratio=0.05, threads=4,epsilon=0.01, contigs=None,
+                max_pileup_depth=DEFAULT_MAX_PILEUP_DEPTH):
     """
     Process the BAM file using multiprocessing for the specified region.
     """
+    validate_max_pileup_depth(max_pileup_depth)
+    depth_label = "0 (unlimited)" if max_pileup_depth == 0 else str(max_pileup_depth)
+    print(f"SNP candidate extraction: samtools mpileup --max-depth {depth_label}", file=sys.stderr, flush=True)
     # Read chromosome information from BAM file
     selected_contigs = resolve_contigs(bam_path, ref_path, contigs, region)
     with pysam.AlignmentFile(bam_path, "rb") as bam:
@@ -228,20 +279,16 @@ def process_bam(bam_path, ref_path, region=None, mismatch=5, total=10, ratio=0.0
             if chrom in selected_contigs:
                 regions.extend(split_regions(chrom, length))
 
-    # Run samtools mpileup for each region in parallel
-    #with Pool(threads) as pool:
-     #   results = pool.starmap(
-      #      run_mpileup,
-       #     [(region, bam_path, ref_path, mismatch, total, ratio,epsilon) for region in regions]
-        #)
-
     widgets = ['Detect SNV: ', progressbar.Percentage(), ' ', progressbar.Bar(marker='=', left='[', right=']'), ' ', progressbar.ETA()]
     bar = progressbar.ProgressBar(widgets=widgets, maxval=len(regions)).start()
 
     # Batch processing
     batch_size = 20 * threads  # Tune this based on the workload and threads
 
-    tasks=[(region, bam_path, ref_path, mismatch, total, ratio, epsilon) for region in regions]
+    tasks = [
+        (region, bam_path, ref_path, mismatch, total, ratio, epsilon, max_pileup_depth)
+        for region in regions
+    ]
     with Pool(processes=threads) as pool:
         all_results = []
         count = 0
@@ -269,6 +316,7 @@ if __name__ == "__main__":
     parser.add_argument("--ref", required=True, help="Path to reference genome fasta file")
     parser.add_argument("--region", required=False, help="Region to process (e.g., chr1 or chr1:1000-2000)")
     add_contigs_argument(parser)
+    add_max_pileup_depth_argument(parser)
     parser.add_argument("--ALT", type=int, default=5, help="Minimum ALT SNV coverage (default: 5)")
     parser.add_argument("--total", type=int, default=10, help="Minimum total base coverage (default: 10)")
     parser.add_argument("--ratio", type=float, default=0.05, help="Minimum ratio of ALT SNV (default: 0.05)")
@@ -276,5 +324,9 @@ if __name__ == "__main__":
     parser.add_argument("--threads", type=int, default=4, help="Number of threads to use (default: 4)")
     args = parser.parse_args()
     args.epsilon=args.epsilon/5
-    process_bam(args.bam, args.ref, args.region, args.ALT, args.total, args.ratio, args.threads,args.epsilon, args.contigs)
+    try:
+        process_bam(args.bam, args.ref, args.region, args.ALT, args.total, args.ratio, args.threads,
+                    args.epsilon, args.contigs, max_pileup_depth=args.max_pileup_depth)
+    except PileupError as exc:
+        sys.exit(str(exc))
 

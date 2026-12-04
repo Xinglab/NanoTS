@@ -7,7 +7,13 @@ import pickle
 import argparse,sys
 from contextlib import redirect_stdout
 
-from nanoTS.bam2tpileup import process_bam
+from nanoTS.bam2tpileup import (
+    DEFAULT_MAX_PILEUP_DEPTH,
+    PileupError,
+    add_max_pileup_depth_argument,
+    process_bam,
+    validate_max_pileup_depth,
+)
 from nanoTS.snp_feature_extraction_multiple import extract_VCF_feature,filter_vcf
 from nanoTS.predict_DNN import run_predict_dnn
 from nanoTS.predict_DNN_phase import run_predict_dnn_phase
@@ -218,7 +224,9 @@ def loop_unphased_feature(step2_feature_alt_file,step2_feature_alt_file_5,step2_
             pickle.dump(feature_for_train, file)
     return(target_chr)
 
-def run_unphased_call(bam, ref, region, ALT, total, ratio, threads, depth, model, outdir, contigs=None):
+def run_unphased_call(bam, ref, region, ALT, total, ratio, threads, depth, model, outdir, contigs=None,
+                      max_pileup_depth=DEFAULT_MAX_PILEUP_DEPTH):
+    validate_max_pileup_depth(max_pileup_depth)
     ensure_directory_exists(outdir)
     required_files = [
         bam,
@@ -235,6 +243,8 @@ def run_unphased_call(bam, ref, region, ALT, total, ratio, threads, depth, model
     # Proceed with further processing if all files exist
     logging.info("All required files exist. Proceeding with unphased call processing...")
     selected_contigs = resolve_contigs(bam, ref, contigs, region)
+    logging.info("SNP candidate extraction max_pileup_depth: %s",
+                 "0 (unlimited)" if max_pileup_depth == 0 else max_pileup_depth)
     
     
     """
@@ -262,7 +272,8 @@ def run_unphased_call(bam, ref, region, ALT, total, ratio, threads, depth, model
                 ratio,
                 threads,
                 epsilon,
-                selected_contigs
+                selected_contigs,
+                max_pileup_depth=max_pileup_depth
             )
     
     # Step 2: Filter VCF candidates
@@ -313,10 +324,12 @@ def ensure_directory_exists(directory):
         logging.info(f"Directory '{directory}' already exists. Continuing...")
         
 def run_full_pipeline(bam, ref, model_unphased, model_phased, outdir,
-                      threads, ALT, total, ratio, depth, hap_qual,region, contigs=None):
+                      threads, ALT, total, ratio, depth, hap_qual,region, contigs=None,
+                      max_pileup_depth=DEFAULT_MAX_PILEUP_DEPTH):
     """
     Full NanoTS pipeline from BAM to final phased VCF, then clean up.
     """
+    validate_max_pileup_depth(max_pileup_depth)
     logging.info("=== Starting full_pipeline ===")
     selected_contigs = resolve_contigs(bam, ref, contigs, region)
     logging.info(f"Selected contigs: {selected_contigs}")
@@ -338,7 +351,8 @@ def run_full_pipeline(bam, ref, model_unphased, model_phased, outdir,
         depth=depth,
         model=model_unphased,
         outdir=outdir,
-        contigs=selected_contigs
+        contigs=selected_contigs,
+        max_pileup_depth=max_pileup_depth
     )
     
     # 3) Haplotype phasing
@@ -459,6 +473,8 @@ def parse_arguments():
     for subparser in (parser_unphased, parser_haplotype, parser_phased, parser_full):
         add_contigs_argument(subparser)
 
+    for subparser in (parser_unphased, parser_full):
+        add_max_pileup_depth_argument(subparser)
 
     return parser.parse_args()
 
@@ -479,7 +495,8 @@ def main():
                 depth=args.depth,
                 model=args.model,
                 outdir=args.outdir,
-                contigs=args.contigs
+                contigs=args.contigs,
+                max_pileup_depth=args.max_pileup_depth
             )
         elif args.command == "haplotype":
             run_haplotype(
@@ -505,13 +522,14 @@ def main():
                 depth=args.depth,
                 hap_qual=args.hap_qual,
                 region=args.region,
-                contigs=args.contigs
+                contigs=args.contigs,
+                max_pileup_depth=args.max_pileup_depth
             )
         else:
             print("Invalid command")
             sys.exit(1)
 
-    except ValueError as exc:
+    except (ValueError, PileupError) as exc:
         logging.error("%s", exc)
         sys.exit(1)
 
