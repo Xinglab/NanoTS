@@ -21,6 +21,8 @@
 ## **Installation**
 **Note**: NanoTS is currently supported **only on Linux systems**.
 
+### Option 1: Conda
+
 Ensure you have **Conda** installed, then create and activate the **nanoTS** environment and install **nanoTS**:
 
 ```bash
@@ -38,6 +40,17 @@ Alternatively, after activating the **nanoTS** environment, run the NanoTS runne
 ```bash
 python ./source/nanoTS-runner.py <subcommand> [OPTIONS]
 ```
+
+### Option 2: Singularity
+
+On Linux x86_64, use **SingularityCE** to pull the [official NanoTS image from Docker Hub](https://hub.docker.com/r/zelinliu/nanots/tags). Singularity saves it as a local SIF that includes NanoTS, its dependencies, and all six pretrained models.
+
+```bash
+singularity pull nanots_latest.sif docker://zelinliu/nanots:latest
+singularity exec --cleanenv nanots_latest.sif nanoTS --help
+```
+
+Rerun the pull command with `--force` to refresh an existing `nanots_latest.sif` after a release. Use a versioned tag when you need to reproduce a specific release. See [Run the example with Singularity](#run-the-example-with-singularity) for a complete command.
 
 ---
 
@@ -311,26 +324,24 @@ nanoTS clean \
   --outdir $outdir
 ```
 
-Run NanoTS with Singularity from the NanoTS repository root (always bind host folders you read/write):
+### Run the example with Singularity
+
+From the NanoTS repository root, use the SIF from the [installation step](#option-2-singularity). The `example/` directory should contain `tutorial.bam` and its index, plus `hg38.fa` and its FASTA index. You can index the reference with the `samtools faidx` command included in the container.
 
 ```bash
-cd example/
+SIF="$PWD/nanots_latest.sif"
+DATA_DIR="$PWD/example"
+OUT_DIR="$DATA_DIR/nanoTS_result"
+mkdir -p "$OUT_DIR"
 
-SIF=../nanots_latest.sif # assumes the SIF is in the NanoTS repository root; adjust if needed
-EXAMPLE_DIR="$(pwd)"
-MODEL_DIR="$(cd ../model && pwd)"   # the model folder in this repository. Adjust if your model files live elsewhere
-
-OUTDIR="$EXAMPLE_DIR/nanoTS_result"
-mkdir -p "$OUTDIR"
-
-# Bind BOTH the data dir and the model dir so the container can see them.
-singularity exec -B "$EXAMPLE_DIR","$MODEL_DIR" "$SIF" \
-  /opt/conda/envs/nanoTS/bin/nanoTS full_pipeline \
-    --bam "$EXAMPLE_DIR/tutorial.bam" \
-    --ref "$EXAMPLE_DIR/hg38.fa" \
-    --model_unphased "$MODEL_DIR/unphased_cDNA_nanopore_R104_HG002.pth" \
-    --model_phased  "$MODEL_DIR/phased_cDNA_nanopore_R104_HG002.pth" \
-    --outdir "$OUTDIR" \
+singularity exec --cleanenv \
+  --bind "$DATA_DIR:/data:ro" --bind "$OUT_DIR:/out:rw" \
+  "$SIF" nanoTS full_pipeline \
+    --bam /data/tutorial.bam \
+    --ref /data/hg38.fa \
+    --model_unphased /opt/nanots/models/unphased_cDNA_nanopore_R104_HG002.pth \
+    --model_phased /opt/nanots/models/phased_cDNA_nanopore_R104_HG002.pth \
+    --outdir /out \
     --threads 24 \
     --ALT 2 --total 2 --ratio 0.05 --max_pileup_depth 5000 --depth 1000 --hap_qual 10
 ```
