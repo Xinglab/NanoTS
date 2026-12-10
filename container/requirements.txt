@@ -1,0 +1,10 @@
+# The CPU PyTorch wheel is installed from the official PyTorch index in Dockerfile.
+numpy==2.4.6
+pandas==3.0.3
+scipy==1.17.1
+scikit-learn==1.9.0
+pysam==0.24.0
+progressbar==2.5
+whatshap==2.8
+setuptools==81.0.0
+wheel==0.47.0

@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!.dockerignore
+!pyproject.toml
+!setup.py
+!README.md
+!LICENSE
+!source/
+!source/**/*.py
+!model/
+!model/*.pth
+!container/
+!container/requirements.txt
+**/__pycache__/
+**/*.egg-info/

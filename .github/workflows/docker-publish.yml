@@ -1,0 +1,164 @@
+name: Publish NanoTS Docker image
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/docker-publish.yml
+      - Dockerfile
+      - .dockerignore
+      - container/**
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to Docker Hub after tests pass (uncheck for validation only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nanots-docker-release
+  queue: max
+
+jobs:
+  docker:
+    if: >-
+      github.repository == 'Xinglab/NanoTS' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch &&
+        github.ref_type == 'branch'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      TEST_IMAGE: nanots:release-test
+    steps:
+      - name: Check out build configuration
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve published stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            [[ "$EVENT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            endpoint="releases/tags/$EVENT_TAG"
+          else
+            endpoint="releases/latest"
+          fi
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/$endpoint" |
+            jq -er 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          path: release-source
+          persist-credentials: false
+
+      - name: Prepare the minimal build context
+        id: context
+        run: |
+          set -euo pipefail
+          revision=$(git -C release-source rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            test "$revision" = "$GITHUB_SHA"
+          fi
+          context="$RUNNER_TEMP/nanots-context"
+          mkdir -p "$context"
+          git -C release-source archive HEAD LICENSE README.md pyproject.toml setup.py source model |
+            tar -x -C "$context"
+          install -m 0644 Dockerfile .dockerignore "$context/"
+          install -D -m 0644 container/requirements.txt "$context/container/requirements.txt"
+          printf 'path=%s\nrevision=%s\n' "$context" "$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build CPU image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ${{ steps.context.outputs.path }}
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: ${{ env.TEST_IMAGE }}
+          build-args: |
+            NANOTS_VERSION=${{ steps.release.outputs.version }}
+            NANOTS_REVISION=${{ steps.context.outputs.revision }}
+          cache-from: type=gha,scope=nanots-linux-amd64
+          cache-to: type=gha,scope=nanots-linux-amd64,mode=max
+
+      - name: Test the actual image as a non-root user
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          bash container/smoke-test.sh "$TEST_IMAGE" "$VERSION"
+          size=$(docker image inspect --format '{{.Size}}' "$TEST_IMAGE")
+          printf '### NanoTS %s (linux/amd64)\n\nCPU pipeline passed. Local image size: %s bytes.\n' \
+            "$VERSION" "$size" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log in to Docker Hub
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish and verify the version tag
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+        id: publish
+        env:
+          NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+            jq -e 'select(.draft == false and .prerelease == false)' >/dev/null
+          ref="${NAMESPACE,,}/nanots:$RELEASE_TAG"
+          image_id=$(docker image inspect --format '{{.Id}}' "$TEST_IMAGE")
+          docker tag "$TEST_IMAGE" "$ref"
+          docker push "$ref"
+          docker image rm "$ref"
+          docker pull "$ref"
+          test "$(docker image inspect --format '{{.Id}}' "$ref")" = "$image_id"
+          bash container/smoke-test.sh "$ref" "$VERSION"
+          size=$(docker buildx imagetools inspect --raw "$ref" | jq -er '[.layers[].size] | add')
+          printf '\nDocker Hub version tag pulled and tested. Compressed layer size: %s bytes.\n' \
+            "$size" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote the current stable release to latest
+        if: steps.publish.outcome == 'success'
+        env:
+          NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          if [[ "$latest" != "$RELEASE_TAG" ]]; then
+            echo 'A different release is marked latest on GitHub. Only the version tag was published.'
+            exit 0
+          fi
+          repo="${NAMESPACE,,}/nanots"
+          docker tag "$repo:$RELEASE_TAG" "$repo:latest"
+          docker push "$repo:latest"
+          docker image rm "$repo:latest"
+          docker pull "$repo:latest"
+          test "$(docker image inspect --format '{{.Id}}' "$repo:latest")" = \
+            "$(docker image inspect --format '{{.Id}}' "$repo:$RELEASE_TAG")"
+          docker run --rm --network none "$repo:latest" --help
+          printf '\nThe latest tag was pushed, pulled, and checked against the version tag.\n' >> "$GITHUB_STEP_SUMMARY"
